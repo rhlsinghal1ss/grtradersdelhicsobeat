@@ -1,8 +1,10 @@
 # db.py
+import re
+from datetime import datetime
+
 import pandas as pd
 import streamlit as st
 from sqlalchemy import text
-from datetime import datetime
 
 conn = st.connection("supabase", type="sql")
 
@@ -21,6 +23,7 @@ SALES_COLS = [
     "sale_id", "sale_date", "username", "cso_name", "beat_id", "beat_name",
     "outlet_id", "outlet_name", "product_id", "product_name", "quantity",
     "created_at", "updated_at", "updated_by", "status", "sale_type", "nil_reason",
+    "beat_days",
 ]
 
 MASTER_TABLE_MAP = {"Users": "users", "Products": "products", "AuditLog": "audit_log"}
@@ -28,7 +31,7 @@ BEAT_TABLE_MAP = {"Beats": "beats", "Outlets": "outlets"}
 
 
 def ensure_tables():
-    """Create all tables if they do not exist. Safe to call every run."""
+    """Create all tables if they do not exist and add any new columns."""
     ddls = [
         """CREATE TABLE IF NOT EXISTS users (
             id SERIAL PRIMARY KEY,
@@ -61,11 +64,17 @@ def ensure_tables():
             beat_id TEXT, beat_name TEXT, outlet_id TEXT, outlet_name TEXT,
             product_id TEXT, product_name TEXT, quantity TEXT,
             created_at TEXT, updated_at TEXT, updated_by TEXT,
-            status TEXT, sale_type TEXT, nil_reason TEXT, month TEXT
+            status TEXT, sale_type TEXT, nil_reason TEXT,
+            beat_days TEXT, month TEXT
         )""",
+    ]
+    alters = [
+        "ALTER TABLE sales ADD COLUMN IF NOT EXISTS beat_days TEXT",
     ]
     with conn.session as s:
         for ddl in ddls:
+            s.execute(text(ddl))
+        for ddl in alters:
             s.execute(text(ddl))
         s.commit()
 
@@ -126,6 +135,26 @@ def read_beat_tab(username: str, tab: str) -> pd.DataFrame:
         f"SELECT {', '.join(cols)} FROM {table} WHERE username = :u",
         params={"u": username},
     )
+    for c in cols:
+        if c not in df.columns:
+            df[c] = ""
+    return df[cols]
+
+
+@st.cache_data(ttl=300)
+def read_all_beats() -> pd.DataFrame:
+    cols = BEAT_TABS["Beats"]
+    df = conn.query(f"SELECT {', '.join(cols)} FROM beats")
+    for c in cols:
+        if c not in df.columns:
+            df[c] = ""
+    return df[cols]
+
+
+@st.cache_data(ttl=300)
+def read_all_outlets() -> pd.DataFrame:
+    cols = BEAT_TABS["Outlets"]
+    df = conn.query(f"SELECT {', '.join(cols)} FROM outlets")
     for c in cols:
         if c not in df.columns:
             df[c] = ""
@@ -214,23 +243,33 @@ def write_sales(username: str, month: str, df: pd.DataFrame):
 def all_sales(start=None, end=None, username=None) -> pd.DataFrame:
     conditions, params = [], {}
     if username:
-        conditions.append("username = :u")
+        conditions.append("s.username = :u")
         params["u"] = username
     if start is not None:
         start_str = start.isoformat() if hasattr(start, "isoformat") else str(start)
-        conditions.append("sale_date >= :start")
+        conditions.append("s.sale_date >= :start")
         params["start"] = start_str
     if end is not None:
         end_str = end.isoformat() if hasattr(end, "isoformat") else str(end)
-        conditions.append("sale_date <= :end")
+        conditions.append("s.sale_date <= :end")
         params["end"] = end_str
     where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
-    df = conn.query(
-        f"SELECT {', '.join(SALES_COLS)} FROM sales{where}",
-        params=params,
-    )
+    base_cols = [c for c in SALES_COLS if c != "beat_days"]
+    select_cols = ", ".join(f"s.{c}" for c in base_cols)
+    sql = f"""
+        SELECT {select_cols},
+               COALESCE(NULLIF(s.beat_days, ''), b.beat_days, '') AS beat_days
+        FROM sales s
+        LEFT JOIN beats b
+          ON b.username = s.username AND b.beat_id = s.beat_id
+        {where}
+    """
+    df = conn.query(sql, params=params)
     if df.empty:
         return empty_sales()
+    for c in SALES_COLS:
+        if c not in df.columns:
+            df[c] = ""
     df = df[df["status"].astype(str).str.lower() != "deleted"]
     df["sale_date_dt"] = pd.to_datetime(df["sale_date"], errors="coerce")
     if start is not None:
