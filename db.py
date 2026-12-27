@@ -1,0 +1,243 @@
+# db.py
+import pandas as pd
+import streamlit as st
+from sqlalchemy import text
+from datetime import datetime
+
+conn = st.connection("supabase", type="sql")
+
+MASTER_TABS = {
+    "Users": ["username", "password_hash", "role", "name", "mobile",
+              "address", "active", "created_at"],
+    "Products": ["product_id", "product_name", "sku", "unit", "active", "created_at"],
+    "AuditLog": ["timestamp", "username", "action", "entity", "record_id", "details"],
+}
+BEAT_TABS = {
+    "Beats": ["beat_id", "username", "beat_name", "beat_days", "active", "created_at"],
+    "Outlets": ["outlet_id", "username", "beat_id", "outlet_name",
+                "owner_name", "mobile", "address", "active", "created_at"],
+}
+SALES_COLS = [
+    "sale_id", "sale_date", "username", "cso_name", "beat_id", "beat_name",
+    "outlet_id", "outlet_name", "product_id", "product_name", "quantity",
+    "created_at", "updated_at", "updated_by", "status", "sale_type", "nil_reason",
+]
+
+MASTER_TABLE_MAP = {"Users": "users", "Products": "products", "AuditLog": "audit_log"}
+BEAT_TABLE_MAP = {"Beats": "beats", "Outlets": "outlets"}
+
+
+def ensure_tables():
+    """Create all tables if they do not exist. Safe to call every run."""
+    ddls = [
+        """CREATE TABLE IF NOT EXISTS users (
+            id SERIAL PRIMARY KEY,
+            username TEXT, password_hash TEXT, role TEXT, name TEXT,
+            mobile TEXT, address TEXT, active TEXT, created_at TEXT
+        )""",
+        """CREATE TABLE IF NOT EXISTS products (
+            id SERIAL PRIMARY KEY,
+            product_id TEXT, product_name TEXT, sku TEXT, unit TEXT,
+            active TEXT, created_at TEXT
+        )""",
+        """CREATE TABLE IF NOT EXISTS audit_log (
+            id SERIAL PRIMARY KEY,
+            timestamp TEXT, username TEXT, action TEXT,
+            entity TEXT, record_id TEXT, details TEXT
+        )""",
+        """CREATE TABLE IF NOT EXISTS beats (
+            id SERIAL PRIMARY KEY,
+            beat_id TEXT, username TEXT, beat_name TEXT, beat_days TEXT,
+            active TEXT, created_at TEXT
+        )""",
+        """CREATE TABLE IF NOT EXISTS outlets (
+            id SERIAL PRIMARY KEY,
+            outlet_id TEXT, username TEXT, beat_id TEXT, outlet_name TEXT,
+            owner_name TEXT, mobile TEXT, address TEXT, active TEXT, created_at TEXT
+        )""",
+        """CREATE TABLE IF NOT EXISTS sales (
+            id SERIAL PRIMARY KEY,
+            sale_id TEXT, sale_date TEXT, username TEXT, cso_name TEXT,
+            beat_id TEXT, beat_name TEXT, outlet_id TEXT, outlet_name TEXT,
+            product_id TEXT, product_name TEXT, quantity TEXT,
+            created_at TEXT, updated_at TEXT, updated_by TEXT,
+            status TEXT, sale_type TEXT, nil_reason TEXT, month TEXT
+        )""",
+    ]
+    with conn.session as s:
+        for ddl in ddls:
+            s.execute(text(ddl))
+        s.commit()
+
+
+def empty_sales():
+    return pd.DataFrame(columns=SALES_COLS)
+
+
+@st.cache_data(ttl=300)
+def read_master(tab: str) -> pd.DataFrame:
+    table = MASTER_TABLE_MAP[tab]
+    cols = MASTER_TABS[tab]
+    df = conn.query(f"SELECT {', '.join(cols)} FROM {table}")
+    for c in cols:
+        if c not in df.columns:
+            df[c] = ""
+    return df[cols]
+
+
+def write_master(tab: str, df: pd.DataFrame):
+    table = MASTER_TABLE_MAP[tab]
+    cols = MASTER_TABS[tab]
+    work = df.copy()
+    for c in cols:
+        if c not in work.columns:
+            work[c] = ""
+    rows = work[cols].fillna("").astype(str).to_dict("records")
+    placeholders = ", ".join(f":{c}" for c in cols)
+    with conn.session as s:
+        s.execute(text(f"DELETE FROM {table}"))
+        if rows:
+            s.execute(
+                text(f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders})"),
+                rows,
+            )
+        s.commit()
+    st.cache_data.clear()
+
+
+def log_action(username, action, entity, record_id="", details=""):
+    sql = text("""INSERT INTO audit_log
+                  (timestamp, username, action, entity, record_id, details)
+                  VALUES (:ts, :u, :a, :e, :r, :d)""")
+    with conn.session as s:
+        s.execute(sql, {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "u": str(username), "a": str(action), "e": str(entity),
+            "r": str(record_id), "d": str(details),
+        })
+        s.commit()
+
+
+@st.cache_data(ttl=300)
+def read_beat_tab(username: str, tab: str) -> pd.DataFrame:
+    table = BEAT_TABLE_MAP[tab]
+    cols = BEAT_TABS[tab]
+    df = conn.query(
+        f"SELECT {', '.join(cols)} FROM {table} WHERE username = :u",
+        params={"u": username},
+    )
+    for c in cols:
+        if c not in df.columns:
+            df[c] = ""
+    return df[cols]
+
+
+def write_beat_tab(username: str, tab: str, df: pd.DataFrame):
+    table = BEAT_TABLE_MAP[tab]
+    cols = BEAT_TABS[tab]
+    work = df.copy()
+    for c in cols:
+        if c not in work.columns:
+            work[c] = ""
+    work["username"] = username
+    rows = work[cols].fillna("").astype(str).to_dict("records")
+    placeholders = ", ".join(f":{c}" for c in cols)
+    with conn.session as s:
+        s.execute(text(f"DELETE FROM {table} WHERE username = :u"), {"u": username})
+        if rows:
+            s.execute(
+                text(f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders})"),
+                rows,
+            )
+        s.commit()
+    st.cache_data.clear()
+
+
+@st.cache_data(ttl=300)
+def read_sales(username: str, month: str) -> pd.DataFrame:
+    df = conn.query(
+        f"SELECT {', '.join(SALES_COLS)} FROM sales "
+        f"WHERE username = :u AND month = :m",
+        params={"u": username, "m": month},
+    )
+    for c in SALES_COLS:
+        if c not in df.columns:
+            df[c] = ""
+    return df[SALES_COLS]
+
+
+def append_sale_rows(username: str, month: str, rows: list[dict]):
+    if not rows:
+        return
+    clean = []
+    for r in rows:
+        row = {c: str(r.get(c, "")) for c in SALES_COLS}
+        row["username"] = username
+        row["month"] = month
+        clean.append(row)
+    cols = SALES_COLS + ["month"]
+    placeholders = ", ".join(f":{c}" for c in cols)
+    with conn.session as s:
+        s.execute(
+            text(f"INSERT INTO sales ({', '.join(cols)}) VALUES ({placeholders})"),
+            clean,
+        )
+        s.commit()
+    st.cache_data.clear()
+
+
+def write_sales(username: str, month: str, df: pd.DataFrame):
+    work = df.copy()
+    for c in SALES_COLS:
+        if c not in work.columns:
+            work[c] = ""
+    work["username"] = username
+    work["month"] = month
+    insert_cols = SALES_COLS + ["month"]
+    rows = work[insert_cols].fillna("").astype(str).to_dict("records")
+    placeholders = ", ".join(f":{c}" for c in insert_cols)
+    with conn.session as s:
+        s.execute(
+            text("DELETE FROM sales WHERE username = :u AND month = :m"),
+            {"u": username, "m": month},
+        )
+        if rows:
+            s.execute(
+                text(f"INSERT INTO sales ({', '.join(insert_cols)}) VALUES ({placeholders})"),
+                rows,
+            )
+        s.commit()
+    st.cache_data.clear()
+
+
+@st.cache_data(ttl=300)
+def all_sales(start=None, end=None, username=None) -> pd.DataFrame:
+    conditions, params = [], {}
+    if username:
+        conditions.append("username = :u")
+        params["u"] = username
+    if start is not None:
+        start_str = start.isoformat() if hasattr(start, "isoformat") else str(start)
+        conditions.append("sale_date >= :start")
+        params["start"] = start_str
+    if end is not None:
+        end_str = end.isoformat() if hasattr(end, "isoformat") else str(end)
+        conditions.append("sale_date <= :end")
+        params["end"] = end_str
+    where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+    df = conn.query(
+        f"SELECT {', '.join(SALES_COLS)} FROM sales{where}",
+        params=params,
+    )
+    if df.empty:
+        return empty_sales()
+    df = df[df["status"].astype(str).str.lower() != "deleted"]
+    df["sale_date_dt"] = pd.to_datetime(df["sale_date"], errors="coerce")
+    if start is not None:
+        start_d = pd.to_datetime(start).date()
+        df = df[df["sale_date_dt"].dt.date >= start_d]
+    if end is not None:
+        end_d = pd.to_datetime(end).date()
+        df = df[df["sale_date_dt"].dt.date <= end_d]
+    df["sale_type"] = df["sale_type"].astype(str).str.strip().replace("", "Sale")
+    return df.drop(columns=["sale_date_dt"], errors="ignore")
