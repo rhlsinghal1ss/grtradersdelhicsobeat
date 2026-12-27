@@ -78,6 +78,48 @@ def ensure_tables():
             s.execute(text(ddl))
         s.commit()
 
+    # Add unique constraints so duplicates can't happen again.
+    # Each in its own transaction so a failure on one (because duplicates
+    # still exist) does not abort the other.
+    for stmt in [
+        "ALTER TABLE beats ADD CONSTRAINT beats_user_beat_unique "
+        "UNIQUE (username, beat_id)",
+        "ALTER TABLE outlets ADD CONSTRAINT outlets_user_outlet_unique "
+        "UNIQUE (username, outlet_id)",
+    ]:
+        try:
+            with conn.session as s:
+                s.execute(text(stmt))
+                s.commit()
+        except Exception:
+            # Constraint already exists, or duplicates still present.
+            # Safe to ignore — cleanup via Admin › Data Cleanup will fix.
+            pass
+
+
+def dedupe_beat_data():
+    """Remove duplicate beat/outlet rows, keeping one row per (username, id)."""
+    result = {"beats": 0, "outlets": 0}
+    with conn.session as s:
+        before = s.execute(text("SELECT COUNT(*) FROM beats")).scalar()
+        s.execute(text(
+            "DELETE FROM beats WHERE id NOT IN "
+            "(SELECT MIN(id) FROM beats GROUP BY username, beat_id)"
+        ))
+        after = s.execute(text("SELECT COUNT(*) FROM beats")).scalar()
+        result["beats"] = max(0, int(before) - int(after))
+
+        before = s.execute(text("SELECT COUNT(*) FROM outlets")).scalar()
+        s.execute(text(
+            "DELETE FROM outlets WHERE id NOT IN "
+            "(SELECT MIN(id) FROM outlets GROUP BY username, outlet_id)"
+        ))
+        after = s.execute(text("SELECT COUNT(*) FROM outlets")).scalar()
+        result["outlets"] = max(0, int(before) - int(after))
+        s.commit()
+    st.cache_data.clear()
+    return result
+
 
 def empty_sales():
     return pd.DataFrame(columns=SALES_COLS)
@@ -169,6 +211,9 @@ def write_beat_tab(username: str, tab: str, df: pd.DataFrame):
         if c not in work.columns:
             work[c] = ""
     work["username"] = username
+    # Drop in-batch duplicates so we never persist a duplicate row.
+    id_col = "beat_id" if tab == "Beats" else "outlet_id"
+    work = work.drop_duplicates(subset=["username", id_col], keep="first")
     rows = work[cols].fillna("").astype(str).to_dict("records")
     placeholders = ", ".join(f":{c}" for c in cols)
     with conn.session as s:
@@ -256,12 +301,18 @@ def all_sales(start=None, end=None, username=None) -> pd.DataFrame:
     where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
     base_cols = [c for c in SALES_COLS if c != "beat_days"]
     select_cols = ", ".join(f"s.{c}" for c in base_cols)
+    # Scalar subquery keeps beat_days lookup immune to duplicate beats rows.
     sql = f"""
         SELECT {select_cols},
-               COALESCE(NULLIF(s.beat_days, ''), b.beat_days, '') AS beat_days
+               COALESCE(
+                   NULLIF(s.beat_days, ''),
+                   (SELECT b.beat_days FROM beats b
+                    WHERE b.username = s.username
+                      AND b.beat_id = s.beat_id
+                    LIMIT 1),
+                   ''
+               ) AS beat_days
         FROM sales s
-        LEFT JOIN beats b
-          ON b.username = s.username AND b.beat_id = s.beat_id
         {where}
     """
     df = conn.query(sql, params=params)
